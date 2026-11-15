@@ -62,6 +62,16 @@ Parameters:
     Type: String
     Default: amazon.nova-lite-v1:0
 
+  CategorizeMaxConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 100
+    Description: >-
+      Reserved concurrency for the Bedrock-invoking Lambda. This is the hard
+      ceiling on parallel model calls, and therefore on spend rate, whatever
+      the request source. Removed without comment in e346eea; restored.
+
   UploadRetentionDays:
     Type: Number
     Default: 1
@@ -151,7 +161,9 @@ Resources:
         # The app POSTs the image straight to S3 with the presigned form fields.
         CorsRules:
           - AllowedHeaders: ['Content-Type', '*']
-            AllowedMethods: [PUT, POST, GET]
+            # POST only: the presigned form is the sole way in. PUT and GET were
+            # allowed here but nothing uses them.
+            AllowedMethods: [POST]
             AllowedOrigins: ['*']
       LifecycleConfiguration:
         Rules:
@@ -281,6 +293,9 @@ Resources:
                   - bedrock:InvokeModel
                   - bedrock:InvokeModelWithResponseStream
                 Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}"
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt CategorizeImageDLQ.Arn
 
   GetJobResultRole:
     Type: AWS::IAM::Role
@@ -336,6 +351,13 @@ Resources:
       Timeout: 30
       MemorySize: 512
       Architectures: [x86_64]
+      # The only function that spends money per invocation. The WAF limits one
+      # IP on prod and nothing on dev; this bounds the total either way.
+      ReservedConcurrentExecutions: !Ref CategorizeMaxConcurrency
+      # Timeouts, out-of-memory kills and init errors never reach the handler's
+      # own error handling. Without this they leave the job pending and no record.
+      DeadLetterConfig:
+        TargetArn: !GetAtt CategorizeImageDLQ.Arn
       Environment:
         Variables:
           TABLE_NAME: !Ref JobsTableName
@@ -343,6 +365,13 @@ Resources:
       Code:
         S3Bucket: !Ref ArtifactsBucket
         S3Key: !Ref CategorizeCodeKey
+
+  CategorizeImageDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "securebin-categorize-dlq${ResourceSuffix}"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
 
   GetJobResultLambda:
     Type: AWS::Lambda::Function

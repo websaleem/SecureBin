@@ -23,6 +23,7 @@ const ALERT_TITLES: Record<ScanErrorKind, string> = {
   IMAGE_TOO_LARGE: 'Photo Too Large',
   UPLOAD_REJECTED: 'Upload Failed',
   NETWORK: 'Connection Problem',
+  SERVICE: 'Service Problem',
   TIMEOUT: 'Taking Too Long',
   BACKEND: 'Categorization Failed',
 };

@@ -38,6 +38,7 @@ export type ScanErrorKind =
   | 'IMAGE_TOO_LARGE'
   | 'UPLOAD_REJECTED'
   | 'NETWORK'
+  | 'SERVICE'
   | 'BACKEND'
   | 'TIMEOUT';
 
@@ -56,7 +57,7 @@ export class ScanError extends Error {
 
 type PresignResponse = { uploadUrl: string; uploadFields: Record<string, string>; jobId: string };
 type JobResult = {
-  status: 'pending' | 'done' | 'failed';
+  status: 'pending' | 'processing' | 'done' | 'failed';
   bin?: string;
   item?: string;
   reason?: string;
@@ -64,6 +65,39 @@ type JobResult = {
   error?: string;
   errorCode?: 'UNCLEAR_IMAGE' | 'MODEL_BUSY' | 'INTERNAL_ERROR';
 };
+
+// A stalled connection otherwise never settles: React Native's fetch has no
+// default timeout, so the scan spinner would run until the app was killed.
+const REQUEST_TIMEOUT_MS = 15000;
+const UPLOAD_TIMEOUT_MS = 60000;
+
+// One failed poll says little — the job is still running server-side — so a
+// few consecutive failures are tolerated before giving up on the scan.
+const POLL_MAX_CONSECUTIVE_FAILURES = 3;
+
+/**
+ * fetch with a timeout, reporting transport failures as NETWORK.
+ *
+ * fetch rejects with a bare TypeError("Network request failed") when offline,
+ * which previously surfaced as a "Categorization Failed" alert.
+ */
+async function request(url: string): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } catch {
+    throw new ScanError(
+      'NETWORK',
+      'Could not reach SecureBin. Check your connection and try again.',
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const SERVICE_MESSAGE =
+  'SecureBin is having a problem on our end. This is not a problem with your photo. Please try again shortly.';
 
 type Dims = { width: number; height: number };
 
@@ -176,12 +210,17 @@ async function categorizeResized(resizedUri: string): Promise<CategorizationResu
   // Bypass CloudFront caching. Presign URLs must be unique per request.
   params.set('t', Date.now().toString());
   
-  const presignRes = await fetch(`${API_BASE}/presign?${params}`);
-  if (!presignRes.ok) throw new Error(`Presign error: ${presignRes.status}`);
+  const presignRes = await request(`${API_BASE}/presign?${params}`);
+  if (!presignRes.ok) {
+    console.log(`[scan] presign failed status=${presignRes.status}`);
+    throw new ScanError('SERVICE', SERVICE_MESSAGE);
+  }
   const { uploadUrl, uploadFields, jobId } = (await presignRes.json()) as PresignResponse;
-  if (!/^[a-zA-Z0-9\-]+$/.test(jobId)) throw new Error('Invalid jobId format');
+  if (typeof jobId !== 'string' || !/^[a-zA-Z0-9\-]+$/.test(jobId) || !uploadUrl || !uploadFields) {
+    console.log('[scan] presign returned an unusable response');
+    throw new ScanError('SERVICE', SERVICE_MESSAGE);
+  }
 
-  // Step 2: upload image directly to S3 via pre-signed POST form
   // Step 2: upload image directly to S3 via pre-signed POST form
   // Use the modern Expo File API natively to bypass deprecation warnings.
   // CRITICAL FIX: ImageManipulator overwrites the same cache file path if manipulated quickly.
@@ -233,10 +272,13 @@ async function categorizeResized(resizedUri: string): Promise<CategorizationResu
           ));
         }
       };
-      xhr.onerror = () => reject(new ScanError(
+      const unreachable = () => reject(new ScanError(
         'NETWORK',
         'Could not reach SecureBin. Check your connection and try again.',
       ));
+      xhr.onerror = unreachable;
+      xhr.timeout = UPLOAD_TIMEOUT_MS;
+      xhr.ontimeout = unreachable;
       xhr.send(formData);
     });
   } finally {
@@ -245,15 +287,45 @@ async function categorizeResized(resizedUri: string): Promise<CategorizationResu
   }
 
   // Step 3: poll for categorization result
+  let consecutiveFailures = 0;
   for (let attempt = 0; attempt < POLL_MAX_ATTEMPTS; attempt++) {
     await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
-    const resultRes = await fetch(`${API_BASE}/result/${jobId}`);
-    if (!resultRes.ok) throw new Error(`Result API error: ${resultRes.status}`);
-    const data = (await resultRes.json()) as JobResult;
+
+    // The image is already uploaded and being categorized, so a dropped
+    // request or a 5xx here is worth retrying rather than discarding the scan.
+    // A 4xx will not change on retry (the job id is wrong or expired).
+    let data: JobResult | null = null;
+    let lastError: ScanError | null = null;
+    let rejected = false;
+    try {
+      const resultRes = await request(`${API_BASE}/result/${jobId}`);
+      if (resultRes.ok) {
+        data = (await resultRes.json()) as JobResult;
+      } else {
+        rejected = resultRes.status < 500;
+        console.log(`[scan] result status=${resultRes.status} jobId=${jobId}`);
+      }
+    } catch (err) {
+      // request() reports transport failures as NETWORK; anything else here is
+      // a body that was not JSON.
+      lastError = err instanceof ScanError ? err : null;
+      console.log(`[scan] poll failed jobId=${jobId}`);
+    }
+
+    if (rejected) throw new ScanError('SERVICE', SERVICE_MESSAGE);
+    if (!data) {
+      consecutiveFailures++;
+      if (consecutiveFailures >= POLL_MAX_CONSECUTIVE_FAILURES) {
+        throw lastError ?? new ScanError('SERVICE', SERVICE_MESSAGE);
+      }
+      continue;
+    }
+    consecutiveFailures = 0;
 
     if (data.status === 'done') {
       if (!['red', 'green', 'yellow', 'white', 'purple', 'blue', 'orange', 'grey'].includes(data.bin ?? '')) {
-        throw new Error(`Unexpected bin value: ${data.bin}`);
+        console.log(`[scan] unexpected bin=${data.bin} jobId=${jobId}`);
+        throw new ScanError('SERVICE', SERVICE_MESSAGE);
       }
       // Normalise confidence to 0–1 regardless of whether Bedrock returns 0.85 or 85
       const rawConf = Number(data.confidence ?? 0);
