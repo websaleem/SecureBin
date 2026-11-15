@@ -12,6 +12,15 @@
       "resizeMode": "contain",
       "backgroundColor": "#ffffff"
     },
+    "ios": {
+      "bundleIdentifier": "com.websaleem.securebin",
+      "buildNumber": "5",
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "SecureBin uses the camera to photograph items for bin classification.",
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
     "android": {
       "versionCode": 5,
       "adaptiveIcon": {
@@ -33,7 +42,9 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "SecureBin uses the camera to photograph items for bin classification."
+          "cameraPermission": "SecureBin uses the camera to photograph items for bin classification.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
         }
       ]
     ],
