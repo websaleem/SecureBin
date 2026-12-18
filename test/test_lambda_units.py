@@ -183,6 +183,109 @@ for label, query, want_status, want_stored in PRESIGN:
               query["council"] in resp["body"], False)
 pre._ddb, pre._s3 = original_pre_ddb, original_pre_s3
 
+# ── Presign sign-in and daily quota ─────────────────────────────────────────
+import base64 as _b64  # noqa: E402
+
+POOL = "ap-southeast-2_TestPool"
+CLIENT = "testclient123"
+ISS = f"https://cognito-idp.ap-southeast-2.amazonaws.com/{POOL}"
+pre.EXPECTED_ISSUER, pre.USER_POOL_CLIENT_ID = ISS, CLIENT
+pre.QUOTA_TABLE, pre.DAILY_SCAN_LIMIT = "quota-table", 2
+
+
+def _jwt(**over):
+    claims = {"iss": ISS, "client_id": CLIENT, "token_use": "access",
+              "sub": "user-1", "exp": int(time.time()) + 600}
+    claims.update(over)
+    enc = lambda d: _b64.urlsafe_b64encode(_jsonlib.dumps(d).encode()).rstrip(b"=").decode()
+    return f"{enc({'alg': 'RS256'})}.{enc(claims)}.sig"
+
+
+class FakeCognito:
+    """Stands in for GetUser: valid only for tokens in `valid`."""
+
+    def __init__(self, valid, sub="user-1"):
+        self.valid, self.sub, self.calls = set(valid), sub, 0
+
+    def get_user(self, AccessToken):
+        self.calls += 1
+        if AccessToken not in self.valid:
+            raise ClientError({"Error": {"Code": "NotAuthorizedException"}}, "GetUser")
+        return {"Username": self.sub, "UserAttributes": [{"Name": "sub", "Value": self.sub}]}
+
+
+class FakeQuotaDDB(FakePresignDDB):
+    """Presign's jobs table plus an in-memory conditional counter."""
+
+    def __init__(self):
+        super().__init__()
+        self.counts = {}
+
+    def update_item(self, **kw):
+        key = kw["Key"]["userDay"]["S"]
+        limit = int(kw["ExpressionAttributeValues"][":limit"]["N"])
+        n = self.counts.get(key, 0)
+        if n >= limit:
+            raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem")
+        self.counts[key] = n + 1
+        return {"Attributes": {"scans": {"N": str(n + 1)}}}
+
+
+def _presign(headers, require=False):
+    pre.REQUIRE_AUTH = require
+    return pre.lambda_handler(
+        {"queryStringParameters": {"mediaType": "image/jpeg"}, "headers": headers}, _ctx)
+
+
+good = _jwt()
+pre._s3 = FakeS3()
+AUTH = [
+    ("valid token", {"x-securebin-auth": good}, False, 200),
+    ("valid token with Bearer prefix", {"x-securebin-auth": f"Bearer {good}"}, False, 200),
+    ("no token while soft", {}, False, 200),
+    ("no token while required", {}, True, 401),
+    ("garbage token", {"x-securebin-auth": "not-a-jwt"}, False, 401),
+    ("token from another user pool", {"x-securebin-auth": _jwt(iss="https://cognito-idp.ap-southeast-2.amazonaws.com/other")}, False, 401),
+    ("token for another client", {"x-securebin-auth": _jwt(client_id="other")}, False, 401),
+    ("id token instead of access", {"x-securebin-auth": _jwt(token_use="id")}, False, 401),
+    ("expired token", {"x-securebin-auth": _jwt(exp=1)}, False, 401),
+    ("revoked token (GetUser refuses)", {"x-securebin-auth": _jwt(jti="revoked")}, False, 401),
+    ("token in Authorization is ignored", {"authorization": good}, True, 401),
+]
+for label, headers, require, want in AUTH:
+    pre._ddb, pre._cognito = FakeQuotaDDB(), FakeCognito({good, f"Bearer {good}"})
+    check(f"presign auth {label}", _presign(headers, require)["statusCode"], want)
+
+# Foreign tokens must be refused before any call to Cognito.
+pre._ddb, pre._cognito = FakeQuotaDDB(), FakeCognito({good})
+_presign({"x-securebin-auth": _jwt(iss="https://evil.example")})
+check("presign foreign issuer never reaches GetUser", pre._cognito.calls, 0)
+
+# Quota: the limit is 2, so the third scan in a day is refused, and a refused
+# scan creates no job.
+pre._ddb, pre._cognito = FakeQuotaDDB(), FakeCognito({good})
+codes = [_presign({"x-securebin-auth": good})["statusCode"] for _ in range(3)]
+check("presign quota allows up to the limit then 429", codes, [200, 200, 429])
+check("presign quota: refused scan creates no job", len(pre._ddb.items), 2)
+body = _jsonlib.loads(_presign({"x-securebin-auth": good})["body"])
+check("presign quota: error code", body.get("code"), "QUOTA_EXCEEDED")
+
+# A different user has their own allowance.
+pre._cognito = FakeCognito({_jwt(sub="user-2")}, sub="user-2")
+check("presign quota is per user", _presign({"x-securebin-auth": _jwt(sub="user-2")})["statusCode"], 200)
+
+# Missing pool configuration must fail closed, not wave requests through.
+pre.EXPECTED_ISSUER = ""
+pre._ddb, pre._cognito = FakeQuotaDDB(), FakeCognito({good})
+check("presign misconfigured pool fails closed", _presign({"x-securebin-auth": good})["statusCode"], 500)
+pre.EXPECTED_ISSUER = ISS
+
+check("quota day rolls over at midnight AEST",
+      (pre._quota_day(1766066399), pre._quota_day(1766066400)), ("2025-12-18", "2025-12-19"))
+
+pre.REQUIRE_AUTH = False
+pre._ddb, pre._s3 = original_pre_ddb, original_pre_s3
+
 def test_lambda_units():
     """Entry point for pytest.
 
