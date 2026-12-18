@@ -17,14 +17,6 @@ env:
   shell: bash
   variables:
     TRACK: "alpha"
-  parameter-store:
-    UPLOAD_KEYSTORE_BASE64: "/securebin/upload-keystore"
-    UPLOAD_STORE_PASSWORD: "/securebin/upload-store-password"
-    UPLOAD_KEY_ALIAS: "/securebin/upload-key-alias"
-    UPLOAD_KEY_PASSWORD: "/securebin/upload-key-password"
-    # CodeBuild resolves this before the build starts, so the stage fails
-    # immediately if the parameter is absent.
-    SERVICE_ACCOUNT_JSON: "/securebin/google-play-service-account"
 
 phases:
   install:
@@ -92,16 +84,27 @@ phases:
     commands:
       - echo "Running Lambda unit tests..."
       - python3 test/test_lambda_units.py
-      - echo "Decoding signing and Play credentials..."
-      - echo "$UPLOAD_KEYSTORE_BASE64" | base64 --decode > android/app/upload.jks
-      - printf '%s' "$SERVICE_ACCOUNT_JSON" > android/app/api.json
-      - chmod 600 android/app/api.json android/app/upload.jks
   build:
     commands:
       - echo "Building signed release AAB..."
       - |
         # Same ABI set and memory settings as the build stage: Play Store
         # devices are ARM, and a 4g heap on a 7GB host got the daemon OOM-killed.
+        # Signing secrets are read here, in the step that needs them, and not
+        # in env.parameter-store. parameter-store exports them for the whole
+        # build, so `npm ci` and every package install script it runs could
+        # read the upload key and its passwords. Now they exist only inside
+        # this shell block.
+        ssm_secret() {
+          aws ssm get-parameter --with-decryption --name "$1" \
+            --query 'Parameter.Value' --output text
+        }
+        UPLOAD_STORE_PASSWORD="$(ssm_secret /securebin/upload-store-password)" \
+          && UPLOAD_KEY_ALIAS="$(ssm_secret /securebin/upload-key-alias)" \
+          && UPLOAD_KEY_PASSWORD="$(ssm_secret /securebin/upload-key-password)" \
+          && ssm_secret /securebin/upload-keystore | base64 --decode > android/app/upload.jks \
+          && chmod 600 android/app/upload.jks \
+          || { echo "FATAL: could not read the signing secrets from SSM"; exit 1; }
         cd android
         ./gradlew bundleRelease \
           -PreactNativeArchitectures=armeabi-v7a,arm64-v8a \
@@ -111,7 +114,11 @@ phases:
           -PSECUREBIN_UPLOAD_STORE_PASSWORD="$UPLOAD_STORE_PASSWORD" \
           -PSECUREBIN_UPLOAD_KEY_ALIAS="$UPLOAD_KEY_ALIAS" \
           -PSECUREBIN_UPLOAD_KEY_PASSWORD="$UPLOAD_KEY_PASSWORD"
+        BUILD_STATUS=$?
         cd ..
+        unset UPLOAD_STORE_PASSWORD UPLOAD_KEY_ALIAS UPLOAD_KEY_PASSWORD
+        shred -u android/app/upload.jks 2>/dev/null || rm -f android/app/upload.jks
+        exit $BUILD_STATUS
   post_build:
     commands:
       - |
@@ -120,7 +127,12 @@ phases:
         if [ "$CODEBUILD_BUILD_SUCCEEDING" != "1" ]; then
           echo "Build did not succeed; skipping Play Store upload."
         else
+          # The Play service-account key is fetched only for the upload, for the
+          # same reason the signing secrets are fetched only for Gradle.
           source .env.deploy \
+            && ( umask 077 && aws ssm get-parameter --with-decryption \
+                   --name /securebin/google-play-service-account \
+                   --query 'Parameter.Value' --output text > android/app/api.json ) \
             && echo "Uploading to Google Play ($TRACK_RESOLVED, as a draft release)..." \
             && ( cd android && fastlane deploy track:"$TRACK_RESOLVED" ) \
             && echo "Play Store upload complete."

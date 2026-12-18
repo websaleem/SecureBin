@@ -114,13 +114,8 @@ export default function CameraScreen() {
 
       router.push({
         pathname: '/result',
-        params: {
-          imageUri: savedUri,
-          bin: result.bin,
-          item: result.item,
-          reason: result.reason,
-          confidence: String(result.confidence),
-        },
+        // Only the id: the result screen reads the record from history.
+        params: { id },
       });
     } catch (err: any) {
       console.error('Categorization error:', err);

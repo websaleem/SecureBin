@@ -4,11 +4,6 @@ env:
   # Run commands in bash explicitly: post_build relies on `source`, which POSIX
   # sh does not provide.
   shell: bash
-  parameter-store:
-    UPLOAD_KEYSTORE_BASE64: "/securebin/upload-keystore"
-    UPLOAD_STORE_PASSWORD: "/securebin/upload-store-password"
-    UPLOAD_KEY_ALIAS: "/securebin/upload-key-alias"
-    UPLOAD_KEY_PASSWORD: "/securebin/upload-key-password"
 
 phases:
   install:
@@ -87,13 +82,26 @@ phases:
       # stops the build before anything is built or deployed.
       - echo "Running Lambda unit tests..."
       - python3 test/test_lambda_units.py
-      - echo "Decoding keystore..."
-      - echo "$UPLOAD_KEYSTORE_BASE64" | base64 --decode > android/app/upload.jks
   build:
     commands:
       - echo "Building release AAB..."
-      - cd android
       - |
+        # Signing secrets are read here, in the step that needs them, and not
+        # in env.parameter-store. parameter-store exports them for the whole
+        # build, so `npm ci` and every package install script it runs could
+        # read the upload key and its passwords. Now they exist only inside
+        # this shell block.
+        ssm_secret() {
+          aws ssm get-parameter --with-decryption --name "$1" \
+            --query 'Parameter.Value' --output text
+        }
+        UPLOAD_STORE_PASSWORD="$(ssm_secret /securebin/upload-store-password)" \
+          && UPLOAD_KEY_ALIAS="$(ssm_secret /securebin/upload-key-alias)" \
+          && UPLOAD_KEY_PASSWORD="$(ssm_secret /securebin/upload-key-password)" \
+          && ssm_secret /securebin/upload-keystore | base64 --decode > android/app/upload.jks \
+          && chmod 600 android/app/upload.jks \
+          || { echo "FATAL: could not read the signing secrets from SSM"; exit 1; }
+        cd android
         # Release builds only need the ABIs real Play Store devices use.
         # gradle.properties lists x86 and x86_64 as well, which exist for
         # emulators; building all four doubled the native compilation and is
@@ -114,7 +122,11 @@ phases:
           -PSECUREBIN_UPLOAD_STORE_PASSWORD="$UPLOAD_STORE_PASSWORD" \
           -PSECUREBIN_UPLOAD_KEY_ALIAS="$UPLOAD_KEY_ALIAS" \
           -PSECUREBIN_UPLOAD_KEY_PASSWORD="$UPLOAD_KEY_PASSWORD"
-      - cd ..
+        BUILD_STATUS=$?
+        cd ..
+        unset UPLOAD_STORE_PASSWORD UPLOAD_KEY_ALIAS UPLOAD_KEY_PASSWORD
+        shred -u android/app/upload.jks 2>/dev/null || rm -f android/app/upload.jks
+        exit $BUILD_STATUS
   post_build:
     commands:
       - |

@@ -35,6 +35,20 @@ export async function getHistory(): Promise<ScanRecord[]> {
   }
 }
 
+/**
+ * Look up one scan by id.
+ *
+ * The result screen is reachable from outside the app through the
+ * securebin:// scheme, so it must never render a result handed to it in route
+ * params: a link could then show any bin, item and reason its author chose.
+ * Only the id travels in the route, and the record itself comes from here.
+ */
+export async function getHistoryRecord(id: string | undefined): Promise<ScanRecord | null> {
+  if (!id) return null;
+  const records = await getHistory();
+  return records.find(r => r.id === id) ?? null;
+}
+
 export async function addToHistory(record: ScanRecord): Promise<void> {
   const existing = await getHistory();
   const updated = [record, ...existing];

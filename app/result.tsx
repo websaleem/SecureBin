@@ -1,11 +1,12 @@
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useEffect, useState } from 'react';
-import { Image, Linking, ScrollView, StyleSheet, TouchableOpacity, Text, View } from 'react-native';
+import { ActivityIndicator, Image, Linking, ScrollView, StyleSheet, TouchableOpacity, Text, View } from 'react-native';
 import { BinResult } from '../components/BinResult';
 import { BINS } from '../constants/bins';
 import { getCouncilUrl } from '../constants/councils';
+import { getHistoryRecord } from '../services/history';
 import { getLocation, LocationProfile } from '../services/location';
-import { BinCategory } from '../types';
+import { BinCategory, ScanRecord } from '../types';
 
 const VALID_BINS = Object.keys(BINS) as BinCategory[];
 
@@ -15,26 +16,53 @@ function isSafeImageUri(uri: string | undefined): uri is string {
 
 export default function ResultScreen() {
   const router = useRouter();
-  const params = useLocalSearchParams<{
-    imageUri: string;
-    bin: string;
-    item?: string;
-    reason: string;
-    confidence: string;
-    readonly?: string;
-  }>();
+  // Only the record id comes from the route. The screen can be opened by a
+  // securebin:// link, so the bin, item and reason are read from local scan
+  // history rather than trusted from the URL.
+  const params = useLocalSearchParams<{ id?: string; readonly?: string }>();
+  const id = typeof params.id === 'string' ? params.id : undefined;
+
+  const [record, setRecord] = useState<ScanRecord | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setLoaded(false);
+    getHistoryRecord(id)
+      .then(r => { if (active) setRecord(r); })
+      .catch(() => { if (active) setRecord(null); })
+      .finally(() => { if (active) setLoaded(true); });
+    return () => { active = false; };
+  }, [id]);
 
   const [location, setLocation] = useState<LocationProfile | null>(null);
   useEffect(() => {
     getLocation().then(setLocation);
   }, []);
 
-  const bin: BinCategory = VALID_BINS.includes(params.bin as BinCategory)
-    ? (params.bin as BinCategory)
-    : 'grey';
-  const confidence = parseFloat(params.confidence ?? '0');
   const isReadonly = params.readonly === '1';
-  const safeImageUri = isSafeImageUri(params.imageUri) ? params.imageUri : undefined;
+
+  if (!loaded) {
+    return (
+      <View style={styles.center}>
+        <ActivityIndicator size="large" color="#4CAF50" />
+      </View>
+    );
+  }
+
+  if (!record) {
+    return (
+      <View style={styles.center}>
+        <Text style={styles.notFoundText}>This scan could not be found.</Text>
+        <TouchableOpacity style={styles.scanAgainBtn} onPress={() => router.replace('/')}>
+          <Text style={styles.scanAgainText}>Back to Scanner</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  const bin: BinCategory = VALID_BINS.includes(record.bin) ? record.bin : 'grey';
+  const confidence = Number.isFinite(record.confidence) ? record.confidence : 0;
+  const safeImageUri = isSafeImageUri(record.imageUri) ? record.imageUri : undefined;
 
   const councilLabel = location?.council ?? 'your council';
   const councilUrl = location ? getCouncilUrl(location.state, location.council) : null;
@@ -47,7 +75,7 @@ export default function ResultScreen() {
         </View>
       ) : null}
 
-      <BinResult bin={bin} item={params.item ?? ''} reason={params.reason ?? ''} confidence={confidence} />
+      <BinResult bin={bin} item={record.item ?? ''} reason={record.reason ?? ''} confidence={confidence} />
 
       <View style={styles.disclaimerBox}>
         <Text style={styles.disclaimerText}>
@@ -76,6 +104,18 @@ export default function ResultScreen() {
 }
 
 const styles = StyleSheet.create({
+  center: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+    gap: 16,
+  },
+  notFoundText: {
+    fontSize: 16,
+    color: '#424242',
+    textAlign: 'center',
+  },
   scroll: { flex: 1, backgroundColor: '#f5f5f5' },
   content: { paddingBottom: 40, alignItems: 'center' },
   imageFrame: {
