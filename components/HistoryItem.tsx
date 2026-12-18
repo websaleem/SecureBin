@@ -18,14 +18,7 @@ export function HistoryItem({ record }: Props) {
   function handlePress() {
     router.push({
       pathname: '/result',
-      params: {
-        imageUri: record.imageUri,
-        bin: record.bin,
-        item: record.item,
-        reason: record.reason,
-        confidence: String(record.confidence),
-        readonly: '1',
-      },
+      params: { id: record.id, readonly: '1' },
     });
   }
 
