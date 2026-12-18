@@ -72,6 +72,27 @@ Parameters:
       ceiling on parallel model calls, and therefore on spend rate, whatever
       the request source. Removed without comment in e346eea; restored.
 
+  RequireAuth:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      'true' refuses /presign without a valid sign-in. Leave 'false' until the
+      app builds that predate sign-in are no longer in use: in that mode a
+      request with no token is still served, but any token sent is verified
+      and counted against the daily limit. Not passing it on a deploy keeps
+      the stack's current value.
+
+  DailyScanLimit:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 1000
+    Description: >-
+      Scans one signed-in account may start per day (resets at midnight AEST).
+      With CategorizeMaxConcurrency this bounds spend per account as well as
+      in total.
+
   UploadRetentionDays:
     Type: Number
     Default: 1
@@ -127,6 +148,83 @@ Resources:
       TimeToLiveSpecification:
         AttributeName: ttl
         Enabled: true
+
+  # One row per account per day, counting scans. Rows expire after two days;
+  # nothing else reads them.
+  ScanQuotaTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "securebin-scan-quota${ResourceSuffix}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userDay
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userDay
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ───────── Cognito (sign-in) ─────────
+  # Email and password accounts. The app talks to Cognito's public API directly
+  # (no hosted UI, no SDK), so the client has no secret and allows only
+  # USER_PASSWORD_AUTH and refresh. Retained: deleting the stack must not
+  # delete every account with it.
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub "securebin-users${ResourceSuffix}"
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: false
+          RequireUppercase: false
+          RequireNumbers: false
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+      # Cognito's built-in sender. It is limited to a small number of emails a
+      # day per account; move to SES (EmailSendingAccount: DEVELOPER) before
+      # sign-ups outgrow it, or verification codes stop arriving.
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: Your SecureBin code
+        EmailMessage: 'Your SecureBin verification code is {####}'
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "securebin-app${ResourceSuffix}"
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      # Sign-in failures say "incorrect email or password" whether or not the
+      # account exists, so the API cannot be used to test which emails have one.
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 180
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
 
   # ───────── Uploads bucket ─────────
   # Every property S3 reports on the live bucket is restated here. An omitted
@@ -258,6 +356,11 @@ Resources:
               - Effect: Allow
                 Action: dynamodb:PutItem
                 Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${JobsTableName}"
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt ScanQuotaTable.Arn
+              # GetUser is authorised by the access token itself and needs no
+              # IAM permission; nothing else in Cognito is granted.
 
   CategorizeImageRole:
     Type: AWS::IAM::Role
@@ -337,6 +440,11 @@ Resources:
         Variables:
           BUCKET_NAME: !Ref UploadsBucketName
           TABLE_NAME: !Ref JobsTableName
+          USER_POOL_ID: !Ref UserPool
+          USER_POOL_CLIENT_ID: !Ref UserPoolClient
+          QUOTA_TABLE: !Ref ScanQuotaTable
+          DAILY_SCAN_LIMIT: !Ref DailyScanLimit
+          REQUIRE_AUTH: !Ref RequireAuth
       Code:
         S3Bucket: !Ref ArtifactsBucket
         S3Key: !Ref PresignCodeKey
@@ -504,6 +612,13 @@ Outputs:
   JobResultFunctionUrl:
     Description: Wire as the CloudFront /result/* origin, with JobResultOAC attached
     Value: !GetAtt GetJobResultFunctionUrl.FunctionUrl
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: >-
+      Public client id the app signs in with. deploy-backend.sh copies it to
+      SSM <prefix>/cognito-client-id, where the build reads it.
+    Value: !Ref UserPoolClient
   PresignOACId:
     Value: !Ref PresignOAC
   JobResultOACId:

@@ -1,6 +1,7 @@
 import { File } from 'expo-file-system';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 import { CategorizationResult } from '../types';
+import { getAccessToken } from './auth';
 import { getLocation } from './location';
 import { deleteQuietly } from './files';
 
@@ -40,7 +41,9 @@ export type ScanErrorKind =
   | 'NETWORK'
   | 'SERVICE'
   | 'BACKEND'
-  | 'TIMEOUT';
+  | 'TIMEOUT'
+  | 'AUTH'
+  | 'QUOTA';
 
 export class ScanError extends Error {
   readonly kind: ScanErrorKind;
@@ -81,11 +84,11 @@ const POLL_MAX_CONSECUTIVE_FAILURES = 3;
  * fetch rejects with a bare TypeError("Network request failed") when offline,
  * which previously surfaced as a "Categorization Failed" alert.
  */
-async function request(url: string): Promise<Response> {
+async function request(url: string, headers?: Record<string, string>): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    return await fetch(url, { signal: controller.signal });
+    return await fetch(url, { signal: controller.signal, headers });
   } catch {
     throw new ScanError(
       'NETWORK',
@@ -94,6 +97,34 @@ async function request(url: string): Promise<Response> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+const SIGNED_OUT_MESSAGE = 'Please sign in again to keep scanning.';
+
+/**
+ * Ask for an upload slot, signed in.
+ *
+ * The token goes in X-SecureBin-Auth rather than Authorization: CloudFront
+ * signs its request to the backend with SigV4, which takes over the
+ * Authorization header, so a token sent there would never arrive.
+ *
+ * A 401 is retried once with a freshly refreshed token, because the stored
+ * one may have been revoked or may have expired in flight. A second 401 means
+ * the sign-in itself is no good.
+ */
+async function presign(url: string): Promise<Response> {
+  for (const force of [false, true]) {
+    const token = await getAccessToken(force).catch(err => {
+      throw err instanceof ScanError
+        ? err
+        : new ScanError('NETWORK', 'Could not reach SecureBin. Check your connection and try again.');
+    });
+    if (!token) throw new ScanError('AUTH', SIGNED_OUT_MESSAGE);
+    const res = await request(url, { 'X-SecureBin-Auth': token });
+    if (res.status !== 401) return res;
+    console.log(`[scan] presign 401 force=${force}`);
+  }
+  throw new ScanError('AUTH', SIGNED_OUT_MESSAGE);
 }
 
 const SERVICE_MESSAGE =
@@ -210,7 +241,13 @@ async function categorizeResized(resizedUri: string): Promise<CategorizationResu
   // Bypass CloudFront caching. Presign URLs must be unique per request.
   params.set('t', Date.now().toString());
   
-  const presignRes = await request(`${API_BASE}/presign?${params}`);
+  const presignRes = await presign(`${API_BASE}/presign?${params}`);
+  if (presignRes.status === 429) {
+    throw new ScanError(
+      'QUOTA',
+      "You've reached today's scan limit. It resets at midnight (AEST).",
+    );
+  }
   if (!presignRes.ok) {
     console.log(`[scan] presign failed status=${presignRes.status}`);
     throw new ScanError('SERVICE', SERVICE_MESSAGE);

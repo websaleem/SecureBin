@@ -5,6 +5,12 @@
 #   ./scripts/deploy-backend.sh prod
 #   ./scripts/deploy-backend.sh dev
 #
+# Sign-in settings are optional environment variables. Left unset, the stack
+# keeps whatever it has now (the template defaults on first deploy):
+#
+#   REQUIRE_AUTH=true ./scripts/deploy-backend.sh prod   # refuse unsigned scans
+#   DAILY_SCAN_LIMIT=50 ./scripts/deploy-backend.sh dev
+#
 # Why this exists: production used to be deployable only by hand, with
 # `aws lambda update-function-code` against functions no stack owned. The code
 # and the infrastructure drifted apart because nothing made them move together.
@@ -41,6 +47,7 @@ done
 
 case "$ENV_NAME" in
   prod)
+    SSM_PREFIX="/securebin/prod"
     STACK="securebin-backend-prod"
     SUFFIX=""
     BUCKET="securebin-image-s3-uploads"
@@ -48,6 +55,7 @@ case "$ENV_NAME" in
     DIST="E90FW67SOXKZN"
     ;;
   dev)
+    SSM_PREFIX="/securebin/dev"
     STACK="securebin-backend-dev"
     SUFFIX="-dev"
     BUCKET="securebin-image-s3-uploads-dev"
@@ -144,6 +152,10 @@ if [ "$ARTIFACTS_ONLY" = "1" ]; then
   exit 0
 fi
 
+AUTH_OVERRIDES=()
+[ -n "${REQUIRE_AUTH:-}" ] && AUTH_OVERRIDES+=("RequireAuth=$REQUIRE_AUTH")
+[ -n "${DAILY_SCAN_LIMIT:-}" ] && AUTH_OVERRIDES+=("DailyScanLimit=$DAILY_SCAN_LIMIT")
+
 echo "=== deploying $STACK"
 aws cloudformation deploy \
   --region "$REGION" \
@@ -160,7 +172,8 @@ aws cloudformation deploy \
     "ArtifactsBucket=$ARTIFACTS" \
     "PresignCodeKey=$KEY_PRESIGN" \
     "CategorizeCodeKey=$KEY_CATEGORIZE" \
-    "JobResultCodeKey=$KEY_RESULT"
+    "JobResultCodeKey=$KEY_RESULT" \
+    ${AUTH_OVERRIDES[@]+"${AUTH_OVERRIDES[@]}"}
 
 if [ "$DRY_RUN" = "1" ]; then
   CS="$(aws cloudformation list-change-sets --region "$REGION" --stack-name "$STACK" \
@@ -172,6 +185,16 @@ if [ "$DRY_RUN" = "1" ]; then
     --query "Changes[].ResourceChange.{Action:Action,Logical:LogicalResourceId,Replace:Replacement,Scope:Scope}" \
     --output table
   exit 0
+fi
+
+# The app build reads the Cognito client id from SSM, next to api-base-url.
+# Copy it from the stack so the two can never disagree.
+CLIENT_ID="$(aws cloudformation describe-stacks --region "$REGION" --stack-name "$STACK" \
+  --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text)"
+if [ -n "$CLIENT_ID" ] && [ "$CLIENT_ID" != "None" ]; then
+  aws ssm put-parameter --region "$REGION" --name "$SSM_PREFIX/cognito-client-id" \
+    --type String --value "$CLIENT_ID" --overwrite >/dev/null
+  echo "=== $SSM_PREFIX/cognito-client-id = $CLIENT_ID"
 fi
 
 echo "=== outputs"

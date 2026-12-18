@@ -247,9 +247,40 @@ All endpoints sit behind the same CloudFront distribution. CloudFront OAC signs 
 
 | Endpoint | Method | Params | Response |
 |----------|--------|--------|----------|
-| `/presign` | GET | `mediaType`, `state`, `council` (query) | `{ uploadUrl, jobId, expiresIn }` |
+| `/presign` | GET | `mediaType`, `state`, `council` (query); `X-SecureBin-Auth: <Cognito access token>` (header) | `{ uploadUrl, jobId, expiresIn }`; 401 `AUTH_*`, 429 `QUOTA_EXCEEDED` |
 | S3 pre-signed URL | PUT | raw JPEG bytes (body) | HTTP 200 |
 | `/result/{jobId}` | GET | path | `{ status, bin?, item?, reason?, confidence?, error? }` |
+
+### Sign-in and the daily scan limit
+
+Scanning needs an email-and-password account in a Cognito user pool that the
+backend stack owns (`securebin-users` / `securebin-users-dev`). The app talks
+to Cognito's public API directly (`services/auth.ts`, no Amplify) and keeps its
+tokens in the device keystore via `expo-secure-store`.
+
+`/presign` checks the access token with Cognito `GetUser`, confirms it was
+issued by this pool for this app client, then spends one of the account's
+`DailyScanLimit` scans (default 30, reset at midnight AEST) in the
+`securebin-scan-quota` table. `/result` stays open: it costs nothing and is
+keyed by an unguessable job id.
+
+The token travels in `X-SecureBin-Auth`, not `Authorization`, because the OAC
+SigV4 signature takes over `Authorization` on the way to the Function URL.
+**The distribution's `/presign` behaviour must forward `X-SecureBin-Auth`**
+(for example with the managed `AllViewerExceptHostHeader` origin request
+policy). If it does not, every signed-in scan arrives with no token.
+
+Rollout, because builds that predate sign-in send no token:
+
+1. `./scripts/deploy-backend.sh dev` creates the pool, the quota table, and SSM
+   `/securebin/dev/cognito-client-id`, which the build reads. `RequireAuth`
+   starts `false`: requests without a token are still served, and any token
+   sent is verified and counted.
+2. Ship the app release with sign-in.
+3. Once old builds are gone, `REQUIRE_AUTH=true ./scripts/deploy-backend.sh prod`.
+
+Cognito's built-in email sender has a low daily cap. Move the pool to SES
+before sign-ups outgrow it, or verification codes stop arriving.
 
 ---
 
@@ -281,6 +312,7 @@ cp .env.example .env
 `.env.example`:
 ```
 EXPO_PUBLIC_API_BASE_URL=https://xxxxxxxx.cloudfront.net
+EXPO_PUBLIC_COGNITO_CLIENT_ID=xxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
 The real value lives in SSM, one per environment. `services/categorizer.ts`

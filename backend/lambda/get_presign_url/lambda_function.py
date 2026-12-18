@@ -1,10 +1,15 @@
+import base64
+import binascii
 import json
 import logging
 import os
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
+
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 # Configure logger — Lambda automatically routes this to CloudWatch Logs
 logger = logging.getLogger()
@@ -18,8 +23,39 @@ _s3 = boto3.client(
 )
 _ddb = boto3.client("dynamodb", region_name=_region)
 
+_cognito = boto3.client("cognito-idp", region_name=_region)
+
 BUCKET = os.environ["BUCKET_NAME"]
 TABLE = os.environ["TABLE_NAME"]
+
+# ── Sign-in ──────────────────────────────────────────────────────────────────
+# Every presign leads to one Bedrock call, so this is where a caller is made to
+# prove who they are and where their daily allowance is spent. /result is left
+# open on purpose: it costs nothing and is keyed by an unguessable job id.
+#
+# The token travels in X-SecureBin-Auth, not Authorization. CloudFront's origin
+# access control signs each request to the Function URL with SigV4 and that
+# signature occupies the Authorization header, so a viewer's Authorization
+# header can never reach this function. The distribution's /presign behaviour
+# must forward X-SecureBin-Auth (an origin request policy that forwards all
+# viewer headers does), or every signed-in request arrives without it.
+AUTH_HEADER = "x-securebin-auth"
+USER_POOL_ID = os.environ.get("USER_POOL_ID", "")
+USER_POOL_CLIENT_ID = os.environ.get("USER_POOL_CLIENT_ID", "")
+EXPECTED_ISSUER = (
+    f"https://cognito-idp.{_region}.amazonaws.com/{USER_POOL_ID}" if USER_POOL_ID else ""
+)
+# "false" while installed copies of the app that predate sign-in are still in
+# use: a request with no token is let through, but a token that is present is
+# always checked and always counted. Flip to "true" once those copies are gone.
+REQUIRE_AUTH = os.environ.get("REQUIRE_AUTH", "false").lower() == "true"
+QUOTA_TABLE = os.environ.get("QUOTA_TABLE", "")
+DAILY_SCAN_LIMIT = int(os.environ.get("DAILY_SCAN_LIMIT", "30"))
+QUOTA_TTL_DAYS = 2
+# Allowances reset at midnight in eastern Australia. A fixed offset rather than
+# a zone name: it needs no tz database in the runtime, and a daylight-saving
+# hour either way does not matter for a daily cap.
+_QUOTA_TZ = timezone(timedelta(hours=10))
 EXPIRES = 300
 TTL_HOURS = 24
 ALLOWED_MEDIA = {"image/jpeg", "image/png", "image/webp"}
@@ -53,6 +89,115 @@ def _json(status, obj):
         "headers": {"Content-Type": "application/json"},
         "body": json.dumps(obj),
     }
+
+
+class AuthError(Exception):
+    """The caller's token is missing, malformed, foreign, expired or revoked."""
+
+
+def _token_from(event):
+    headers = event.get("headers") or {}
+    # Function URLs lowercase header names; be tolerant of a test harness or a
+    # future API Gateway front that does not.
+    raw = headers.get(AUTH_HEADER)
+    if raw is None:
+        for name, value in headers.items():
+            if name.lower() == AUTH_HEADER:
+                raw = value
+                break
+    raw = (raw or "").strip()
+    if raw[:7].lower() == "bearer ":
+        raw = raw[7:].strip()
+    return raw
+
+
+def _unverified_claims(token):
+    """Decode a JWT payload without checking its signature.
+
+    Never trusted on its own: Cognito's GetUser verifies the signature, expiry
+    and revocation. What GetUser does NOT do is check that the token came from
+    THIS user pool — any Cognito pool's access token passes GetUser against the
+    pool that issued it, and anyone can create a pool. The issuer and client
+    checks below are what tie the token to SecureBin.
+    """
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise AuthError("not a JWT")
+    payload = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        raise AuthError("undecodable payload")
+    if not isinstance(claims, dict):
+        raise AuthError("payload is not an object")
+    return claims
+
+
+def _authenticate(token, now):
+    """Return the Cognito user id (sub) for a valid SecureBin access token."""
+    if not EXPECTED_ISSUER or not USER_POOL_CLIENT_ID:
+        # Misconfiguration must not read as "nobody is signed in", which in
+        # soft mode would wave every request through uncounted.
+        raise RuntimeError("USER_POOL_ID / USER_POOL_CLIENT_ID not configured")
+    claims = _unverified_claims(token)
+    if claims.get("iss") != EXPECTED_ISSUER:
+        raise AuthError("wrong issuer")
+    if claims.get("client_id") != USER_POOL_CLIENT_ID:
+        raise AuthError("wrong client")
+    if claims.get("token_use") != "access":
+        raise AuthError("not an access token")
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or exp <= now:
+        raise AuthError("expired")
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not sub:
+        raise AuthError("no subject")
+    try:
+        user = _cognito.get_user(AccessToken=token)
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code", "")
+        if code in ("NotAuthorizedException", "UserNotFoundException"):
+            raise AuthError(code)
+        raise
+    attrs = {a.get("Name"): a.get("Value") for a in user.get("UserAttributes", [])}
+    if attrs.get("sub") and attrs["sub"] != sub:
+        raise AuthError("subject mismatch")
+    return sub
+
+
+class QuotaExceeded(Exception):
+    pass
+
+
+def _quota_day(now):
+    return datetime.fromtimestamp(now, _QUOTA_TZ).strftime("%Y-%m-%d")
+
+
+def _consume_quota(user_id, now):
+    """Count one scan against today's allowance, refusing past the limit.
+
+    One conditional write: the check and the increment cannot be split by a
+    concurrent request, so parallel scans cannot overshoot the limit.
+    """
+    try:
+        resp = _ddb.update_item(
+            TableName=QUOTA_TABLE,
+            Key={"userDay": {"S": f"{user_id}#{_quota_day(now)}"}},
+            UpdateExpression="ADD scans :one SET #ttl = if_not_exists(#ttl, :ttl)",
+            ConditionExpression="attribute_not_exists(scans) OR scans < :limit",
+            ExpressionAttributeNames={"#ttl": "ttl"},
+            ExpressionAttributeValues={
+                ":one": {"N": "1"},
+                ":limit": {"N": str(DAILY_SCAN_LIMIT)},
+                ":ttl": {"N": str(int(now) + QUOTA_TTL_DAYS * 86400)},
+            },
+            ReturnValues="UPDATED_NEW",
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            raise QuotaExceeded()
+        raise
+    return int(resp["Attributes"]["scans"]["N"])
 
 
 def _validate_location(state, council):
@@ -90,6 +235,35 @@ def lambda_handler(event, context):
     logger.info("presign invoked", extra={"request_id": request_id})
 
     try:
+        # Step 0: who is asking, and do they have scans left today?
+        now = int(time.time())
+        token = _token_from(event)
+        user_id = None
+        if token:
+            try:
+                user_id = _authenticate(token, now)
+            except AuthError as e:
+                logger.info("Rejected token (%s) | request_id=%s", e, request_id)
+                return _json(401, {"error": "Sign in again", "code": "AUTH_INVALID"})
+        elif REQUIRE_AUTH:
+            logger.info("No token | request_id=%s", request_id)
+            return _json(401, {"error": "Sign in required", "code": "AUTH_REQUIRED"})
+        else:
+            logger.info("No token, allowed while REQUIRE_AUTH=false | request_id=%s", request_id)
+
+        if user_id:
+            try:
+                used = _consume_quota(user_id, now)
+            except QuotaExceeded:
+                logger.info("Daily limit reached | user=%s | request_id=%s", user_id, request_id)
+                return _json(429, {
+                    "error": "Daily scan limit reached",
+                    "code": "QUOTA_EXCEEDED",
+                    "limit": DAILY_SCAN_LIMIT,
+                })
+            logger.info("Scan %d/%d today | user=%s | request_id=%s",
+                        used, DAILY_SCAN_LIMIT, user_id, request_id)
+
         # Step 1: parse mediaType from query string
         params = event.get("queryStringParameters") or {}                     
         media_type = params.get("mediaType")
@@ -118,7 +292,6 @@ def lambda_handler(event, context):
         logger.info("Generated job | jobId=%s | key=%s | request_id=%s", job_id, key, request_id)
 
         # Step 4: write pending row to DynamoDB
-        now = int(time.time())
         ttl_value = now + TTL_HOURS * 3600
         try:
             _ddb.put_item(
