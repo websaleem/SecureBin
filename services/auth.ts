@@ -1,3 +1,4 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 
 /**
@@ -21,6 +22,8 @@ const KEY_ACCESS = 'sb_auth_access';
 const KEY_ACCESS_EXP = 'sb_auth_access_exp';
 const KEY_REFRESH = 'sb_auth_refresh';
 const KEY_EMAIL = 'sb_auth_email';
+// Lives in AsyncStorage, which is wiped on uninstall. See loadSession.
+const KEY_INSTALL_MARK = 'sb_auth_install_mark';
 
 // Refresh a little before expiry so a token cannot lapse between being read
 // here and being checked by the backend.
@@ -116,6 +119,19 @@ export function onAuthChange(fn: (signedIn: boolean) => void): () => void {
 
 async function loadSession(): Promise<Session | null> {
   if (cached !== undefined) return cached;
+  // The iOS keychain survives uninstalling the app, so a reinstall would come
+  // back signed in to whatever account was last used, which may not be the
+  // current owner's. AsyncStorage does not survive, so a missing mark means
+  // this is a fresh install and anything in the keystore is left over.
+  // On Android the keystore entries go with the app and this is a no-op.
+  if (!(await AsyncStorage.getItem(KEY_INSTALL_MARK))) {
+    await Promise.all(
+      [KEY_ACCESS, KEY_ACCESS_EXP, KEY_REFRESH, KEY_EMAIL].map(k =>
+        SecureStore.deleteItemAsync(k).catch(() => undefined),
+      ),
+    );
+    await AsyncStorage.setItem(KEY_INSTALL_MARK, '1');
+  }
   const [accessToken, exp, refreshToken, email] = await Promise.all([
     SecureStore.getItemAsync(KEY_ACCESS),
     SecureStore.getItemAsync(KEY_ACCESS_EXP),
