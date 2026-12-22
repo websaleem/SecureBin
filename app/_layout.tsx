@@ -12,6 +12,7 @@ export default function RootLayout() {
         }}
       >
         <Stack.Screen name="index" options={{ title: 'SecureBin', headerShown: false }} />
+        <Stack.Screen name="signin" options={{ title: 'Sign In', headerShown: false, gestureEnabled: false }} />
         <Stack.Screen name="setup" options={{ title: 'Setup', headerShown: false, presentation: 'fullScreenModal' }} />
         <Stack.Screen name="result" options={{ title: 'Result', presentation: 'modal' }} />
         <Stack.Screen name="history" options={{ title: 'Scan History' }} />

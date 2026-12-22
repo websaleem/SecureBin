@@ -35,7 +35,7 @@
     <h1 style="margin:0;">SecureBin – Privacy Policy</h1>
   </div>
   <p class="meta">
-    Last updated: September 20, 2026 &nbsp;·&nbsp; Version 1.0.3<br />
+    Last updated: December 18, 2026 &nbsp;·&nbsp; Version 1.1.0<br />
     Developer: Saleem Khan &nbsp;·&nbsp;
     <a href="/">https://securebin.websaleem.com</a>
   </p>
@@ -55,17 +55,20 @@
   <h2>1. Data Collected</h2>
   <p>SecureBin collects the following information:</p>
   <ul>
+    <li><strong>Account email and password</strong> — you need an account to scan. Your email address is used only to sign you in and to send verification and password-reset codes. Your password is handled by Amazon Cognito and is never stored by SecureBin.</li>
+    <li><strong>Daily scan count</strong> — the number of scans your account started each day, used to apply a fair-use daily limit. Stored against an anonymous account ID, not your email, and deleted automatically after two days.</li>
     <li><strong>Camera images</strong> — photos you take within the app. Only the area inside the 4:3 capture frame is processed; the full camera frame is never stored or transmitted.</li>
     <li><strong>State and council</strong> — the Australian state/territory and local council you select in Settings. Used to personalise bin advice to your council's specific rules.</li>
     <li><strong>Scan results</strong> — for each scan: the identified item name, bin category, reason, and a confidence score. Confidence is stored in the database but not shown in the app.</li>
     <li><strong>Scan history</strong> — a locally stored record of past scans including the cropped image, item name, bin, and reason.</li>
   </ul>
-  <p>SecureBin does <strong>not</strong> collect your name, email address, device identifiers, location coordinates (GPS), contacts, or any other personal information beyond what is listed above.</p>
+  <p>SecureBin does <strong>not</strong> collect your name, device identifiers, location coordinates (GPS), contacts, or any other personal information beyond what is listed above.</p>
 
   <h2>2. Where Data Is Stored</h2>
   <ul>
     <li><strong>On your device</strong> — scan history (images and result records) is stored locally using AsyncStorage and the app's document directory. It persists until you tap "Clear All History" or uninstall the app.</li>
     <li><strong>Location preference</strong> — your selected state and council are stored locally in AsyncStorage and never synced to a server.</li>
+    <li><strong>Amazon Cognito</strong> — your account (email address, a securely hashed password and an account ID) is stored in AWS Asia Pacific (Sydney) until you delete the account.</li>
     <li><strong>AWS DynamoDB</strong> — each scan job record (item name, bin, reason, confidence, state, council) is stored temporarily with a 24-hour TTL. Records expire automatically and are not retained beyond that period.</li>
   </ul>
 
@@ -100,6 +103,8 @@
 
   <h2>5. Your Controls</h2>
   <ul>
+    <li><strong>Delete your account</strong> — open Settings (⚙) on the camera screen and tap "Delete Account". Your account and email address are deleted from Amazon Cognito immediately. You can also ask us to delete it through the <a href="contact-support.html">Contact Support</a> page.</li>
+    <li><strong>Sign out</strong> — tap "Sign Out" in Settings to remove your sign-in from this device.</li>
     <li><strong>Clear scan history</strong> — tap "Clear All History" on the History screen to permanently delete all locally stored scan records and images.</li>
     <li><strong>Update location</strong> — tap the Settings button (⚙) on the camera screen at any time to change your state and council. The new selection takes effect on the next scan.</li>
     <li><strong>Uninstall</strong> — removing the app from your device deletes all locally stored data.</li>
@@ -107,6 +112,7 @@
 
   <h2>6. Data Retention</h2>
   <ul>
+    <li><strong>Account</strong> — kept until you delete it. Daily scan counts expire after two days.</li>
     <li><strong>On-device history</strong> — retained indefinitely until you clear it manually or uninstall the app.</li>
     <li><strong>AWS DynamoDB job records</strong> — automatically expire after 24 hours via DynamoDB TTL.</li>
     <li><strong>AWS S3 images</strong> — automatically deleted by a bucket lifecycle rule, whether classification succeeded or failed. S3 applies the rule in a daily sweep, so removal happens within about 48 hours of upload and usually sooner. Images are not otherwise retained in S3, and are never copied elsewhere.</li>
@@ -118,7 +124,8 @@
     <li><strong>Amazon CloudFront</strong> — CDN and HTTPS endpoint for all API requests.</li>
     <li><strong>AWS Lambda</strong> — serverless functions for presigning URLs, retrieving results, and processing images.</li>
     <li><strong>Amazon S3</strong> — temporary private storage for uploaded images (expired by a daily lifecycle sweep, within about 48 hours).</li>
-    <li><strong>Amazon DynamoDB</strong> — temporary job tracking with 24-hour TTL.</li>
+    <li><strong>Amazon DynamoDB</strong> — temporary job tracking with 24-hour TTL, and daily scan counts kept for two days.</li>
+    <li><strong>Amazon Cognito</strong> — account sign-in and the emails that carry verification and password-reset codes.</li>
     <li><strong>Amazon Bedrock</strong> — vision AI classification using Amazon Nova Lite, hosted in AWS Asia Pacific (Sydney).</li>
   </ul>
   <p>

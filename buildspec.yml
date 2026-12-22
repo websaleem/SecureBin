@@ -55,7 +55,12 @@ phases:
         if [ -z "$CF_DIST_ID" ] || [ "$CF_DIST_ID" = "None" ]; then
           echo "FATAL: SSM parameter ${SSM_PREFIX}/cloudfront-dist-id is missing or empty"; exit 1
         fi
+        COGNITO_CLIENT_ID=$(aws ssm get-parameter --name ${SSM_PREFIX}/cognito-client-id --query 'Parameter.Value' --output text)
+        if [ -z "$COGNITO_CLIENT_ID" ] || [ "$COGNITO_CLIENT_ID" = "None" ]; then
+          echo "FATAL: SSM parameter ${SSM_PREFIX}/cognito-client-id is missing or empty (run scripts/deploy-backend.sh first)"; exit 1
+        fi
         echo "EXPO_PUBLIC_API_BASE_URL=$API_URL" > $ENV_FILE
+        echo "EXPO_PUBLIC_COGNITO_CLIENT_ID=$COGNITO_CLIENT_ID" >> $ENV_FILE
         cat $ENV_FILE
         echo "export SSM_PREFIX=$SSM_PREFIX" > .env.deploy
         echo "export TARGET_BUCKET=$TARGET_BUCKET" >> .env.deploy

@@ -13,6 +13,7 @@ import {
   View,
 } from 'react-native';
 import { useCamera } from '../hooks/useCamera';
+import { isSignedIn } from '../services/auth';
 import { categorizeImage, type ScanErrorKind } from '../services/categorizer';
 import { deleteQuietly } from '../services/files';
 import { addToHistory, saveImageLocally } from '../services/history';
@@ -26,6 +27,8 @@ const ALERT_TITLES: Record<ScanErrorKind, string> = {
   SERVICE: 'Service Problem',
   TIMEOUT: 'Taking Too Long',
   BACKEND: 'Categorization Failed',
+  AUTH: 'Signed Out',
+  QUOTA: 'Daily Limit Reached',
 };
 
 function measureView(ref: React.RefObject<View | null>): Promise<{ x: number; y: number; width: number; height: number }> {
@@ -62,10 +65,16 @@ export default function CameraScreen() {
   const [isCategorizing, setIsClassifying] = useState(false);
   const reticleRef = useRef<View>(null);
 
+  // Sign-in comes first, then the council. Each screen returns here when done,
+  // so this runs again and moves on to whichever step is still missing.
   useEffect(() => {
-    getLocation().then(loc => {
-      if (!loc) router.replace('/setup');
-    });
+    (async () => {
+      if (!(await isSignedIn())) {
+        router.replace('/signin');
+        return;
+      }
+      if (!(await getLocation())) router.replace('/setup');
+    })();
   }, []);
 
   const busy = isCapturing || isCategorizing;
@@ -131,7 +140,9 @@ export default function CameraScreen() {
       Alert.alert(
         title,
         err.message || 'Could not categorize the item. Please try again.',
-        [{ text: 'OK' }]
+        err?.kind === 'AUTH'
+          ? [{ text: 'Sign In', onPress: () => router.replace('/signin') }]
+          : [{ text: 'OK' }]
       );
     } finally {
       // The cropped frame has been copied into scan_images (or the scan failed

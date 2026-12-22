@@ -1,6 +1,7 @@
 import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Alert,
   FlatList,
   KeyboardAvoidingView,
   Modal,
@@ -13,6 +14,7 @@ import {
   View,
 } from 'react-native';
 import { COUNCILS } from '../constants/councils';
+import { AuthError, deleteAccount, getSignedInEmail, signOut } from '../services/auth';
 import { getLocation, saveLocation } from '../services/location';
 
 const STATES = ['ACT', 'NSW', 'NT', 'QLD', 'SA', 'TAS', 'VIC', 'WA'];
@@ -24,6 +26,7 @@ export default function SetupScreen() {
   const [isUpdate, setIsUpdate] = useState(false);
   const [pickerVisible, setPickerVisible] = useState(false);
   const [search, setSearch] = useState('');
+  const [accountEmail, setAccountEmail] = useState<string | null>(null);
 
   useEffect(() => {
     getLocation().then(loc => {
@@ -33,7 +36,40 @@ export default function SetupScreen() {
         setIsUpdate(true);
       }
     });
+    getSignedInEmail().then(setAccountEmail);
   }, []);
+
+  async function handleSignOut() {
+    await signOut();
+    router.dismissAll();
+    router.replace('/signin');
+  }
+
+  function handleDeleteAccount() {
+    Alert.alert(
+      'Delete account?',
+      'This permanently deletes your SecureBin account and email address. Your scan history on this phone is not affected. This cannot be undone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await deleteAccount();
+              router.dismissAll();
+              router.replace('/signin');
+            } catch (err) {
+              Alert.alert(
+                'Could not delete account',
+                err instanceof AuthError ? err.message : 'Please try again.',
+              );
+            }
+          },
+        },
+      ],
+    );
+  }
 
   const councils = useMemo(
     () => COUNCILS[selectedState] ?? [],
@@ -128,6 +164,21 @@ export default function SetupScreen() {
         >
           <Text style={styles.saveBtnText}>{isUpdate ? 'Save' : 'Continue'}</Text>
         </TouchableOpacity>
+
+        {isUpdate && accountEmail && (
+          <View style={styles.accountBox}>
+            <Text style={styles.sectionLabel}>Account</Text>
+            <Text style={styles.accountEmail}>{accountEmail}</Text>
+            <View style={styles.accountActions}>
+              <TouchableOpacity style={styles.accountBtn} onPress={handleSignOut} activeOpacity={0.75}>
+                <Text style={styles.accountBtnText}>Sign Out</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.accountBtn} onPress={handleDeleteAccount} activeOpacity={0.75}>
+                <Text style={[styles.accountBtnText, styles.deleteText]}>Delete Account</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
 
         <View style={styles.disclaimerBox}>
           <Text style={styles.disclaimerTitle}>Independent app</Text>
@@ -295,6 +346,34 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 17,
     fontWeight: '700',
+  },
+  accountBox: {
+    marginTop: 32,
+  },
+  accountEmail: {
+    color: '#fff',
+    fontSize: 16,
+    marginBottom: 12,
+  },
+  accountActions: {
+    flexDirection: 'row',
+    gap: 12,
+  },
+  accountBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: 'rgba(255,255,255,0.2)',
+    alignItems: 'center',
+  },
+  accountBtnText: {
+    color: 'rgba(255,255,255,0.85)',
+    fontWeight: '600',
+    fontSize: 15,
+  },
+  deleteText: {
+    color: '#ff8a80',
   },
   disclaimerBox: {
     marginTop: 28,
